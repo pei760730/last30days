@@ -227,8 +227,9 @@ def _failures(report: schema.Report) -> tuple[str, ...]:
         text = _FAILURE_TEXT.get(outcome.state)
         if not text or report.items_by_source.get(source):
             continue
-        code = re.search(r"\bHTTP (\d{3})\b", outcome.detail or "")
-        found.append(f"{_source_label(source)} {text}" + (f"(HTTP {code.group(1)})" if code else ""))
+        # 重試過的 detail 會有兩個代碼,狀態取自最後一次,代碼也取最後一個。
+        codes = re.findall(r"\bHTTP (\d{3})\b", outcome.detail or "")
+        found.append(f"{_source_label(source)} {text}" + (f"(HTTP {codes[-1]})" if codes else ""))
     return tuple(found)
 
 
@@ -621,7 +622,7 @@ def _empty_note(topic: str, head: Head, candidates: int, repeats: int, dropped: 
     if head.sources:
         return f"📭 {label}有資料，但沒有符合選條條件的內容。"
     if head.failures:
-        return f"⚠️ {label}今天沒查成,不代表沒有新消息。"
+        return f"⚠️ {label}沒拿到任何內容,但有來源沒查成,不代表沒有新消息。"
     return f"📭 {label}觀察窗內沒有內容。"
 
 
@@ -820,6 +821,7 @@ def main(argv: list[str]) -> int:
     # 本體,不能混東西進去。
     label = topic or "(未指定主題)"
     detail = f"「{label}」{shaped.input_error}".replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    failed = f"；沒查成:{'、'.join(shaped.failures)}" if shaped.failures else ""
     if shaped.input_state == "invalid-report":
         print(f"::error title=daily-brief Report 結構解析失敗::{detail}", file=sys.stderr)
     elif shaped.input_state == "incomplete":
@@ -836,20 +838,15 @@ def main(argv: list[str]) -> int:
             f"全部在近 {args.window} 天送過",
             file=sys.stderr,
         )
-    elif shaped.items == 0 and shaped.failures and not shaped.responsive_sources:
-        print(
-            f"::warning title=daily-brief 來源沒查成::「{label}」{'、'.join(shaped.failures)}",
-            file=sys.stderr,
-        )
     elif shaped.items == 0:
-        diagnosis = "有資料，但沒有符合選條條件的內容" if shaped.responsive_sources else "觀察窗內沒有內容"
-        print(f"::warning title=daily-brief 空結果::「{label}」{diagnosis}", file=sys.stderr)
+        diagnosis = "有資料，但沒有符合選條條件的內容" if shaped.responsive_sources else "沒拿到任何內容"
+        print(f"::warning title=daily-brief 空結果::「{label}」{diagnosis}{failed}", file=sys.stderr)
     elif shaped.items < MAX_ITEMS:
         print(
             f"::warning title=daily-brief 缺條目::「{label}」只取到 "
             f"{shaped.items}/{MAX_ITEMS} 條(候選 {shaped.candidates} 條、"
             f"近重複 {shaped.near_duplicates} 條、跨日重複 {shaped.repeats} 條、"
-            f"篇幅略過 {shaped.dropped_for_budget} 條)",
+            f"篇幅略過 {shaped.dropped_for_budget} 條){failed}",
             file=sys.stderr,
         )
 

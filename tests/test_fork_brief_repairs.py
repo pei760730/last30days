@@ -120,9 +120,30 @@ def test_blocked_sources_are_not_reported_as_no_news(tmp_path, capsys):
     btm.main(["brief_to_message.py", str(path), "Palantir"])
     output = capsys.readouterr()
     assert "沒查成:Web 連不上、Reddit 被擋(HTTP 403)" in output.out
-    assert "今天沒查成" in output.out
+    assert "沒拿到任何內容,但有來源沒查成" in output.out
     assert "觀察窗內沒有內容" not in output.out
-    assert "::warning title=daily-brief 來源沒查成" in output.err
+    assert "::warning title=daily-brief 空結果" in output.err
+    assert "沒查成:Web 連不上、Reddit 被擋(HTTP 403)" in output.err
+
+
+def test_data_without_a_story_is_not_called_a_failed_search(tmp_path, capsys):
+    """有來源拿到東西、只是沒有一條過門檻,另有來源沒查成。"""
+    evidence = with_status(
+        report(Spec("Palantir zero score residue", score=0)), polymarket=("timeout", None),
+    )
+    path = tmp_path / "report.json"
+    path.write_text(raw(evidence), encoding="utf-8")
+    btm.main(["brief_to_message.py", str(path), "Palantir"])
+    output = capsys.readouterr()
+    assert "有資料，但沒有符合選條條件的內容" in output.out
+    assert "沒拿到任何內容" not in output.out + output.err
+    assert "沒查成:Polymarket 逾時" in output.out and "沒查成:Polymarket 逾時" in output.err
+
+
+def test_code_comes_from_the_last_attempt():
+    detail = "HTTP 503: x (retried once, still failed: HTTP 403: Blocked)"
+    message = btm.shape(raw(with_status(report(), reddit=("auth-failed", detail))), "Palantir").message
+    assert "Reddit 被擋(HTTP 403)" in message
 
 
 @pytest.mark.parametrize("state", sorted(btm._FAILURE_TEXT))
