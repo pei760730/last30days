@@ -2,6 +2,7 @@
 
 import datetime as dt
 import json
+import typing
 from dataclasses import replace
 from pathlib import Path
 
@@ -100,6 +101,59 @@ def test_valid_empty_report_has_a_distinct_diagnostic(tmp_path, capsys):
     assert "輸入空白或殘缺" not in output.out
     assert "解析失敗" not in output.out
     assert "::error" not in output.err
+
+
+def with_status(evidence, **states):
+    for source, (state, detail) in states.items():
+        evidence.source_status[source] = schema.SourceOutcome(source=source, state=state, detail=detail)
+    return evidence
+
+
+def test_blocked_sources_are_not_reported_as_no_news(tmp_path, capsys):
+    """2026-11-11 起 Reddit 回 404/403,早報卻連寫六週「觀察窗內沒有內容」。"""
+    path = tmp_path / "report.json"
+    path.write_text(raw(with_status(
+        report(),
+        reddit=("auth-failed", "HTTP 403: Blocked"),
+        grounding=("unreachable", "Keyless web search unavailable"),
+    )), encoding="utf-8")
+    btm.main(["brief_to_message.py", str(path), "Palantir"])
+    output = capsys.readouterr()
+    assert "沒查成:Web 連不上、Reddit 被擋(HTTP 403)" in output.out
+    assert "今天沒查成" in output.out
+    assert "觀察窗內沒有內容" not in output.out
+    assert "::warning title=daily-brief 來源沒查成" in output.err
+
+
+@pytest.mark.parametrize("state", sorted(btm._FAILURE_TEXT))
+def test_every_failure_state_has_words(state):
+    message = btm.shape(raw(with_status(report(), reddit=(state, None))), "Palantir").message
+    assert f"沒查成:Reddit {btm._FAILURE_TEXT[state]}\n" in message
+
+
+def test_new_upstream_states_must_be_classified():
+    """上游加新狀態時在這裡紅,而不是在早報裡默默消失。"""
+    assert set(btm._FAILURE_TEXT) | {"ok", "no-results", "partial", "skipped-unconfigured"} == set(
+        typing.get_args(schema.RunOutcomeState)
+    )
+
+
+@pytest.mark.parametrize("state", ["ok", "no-results", "skipped-unconfigured"])
+def test_quiet_sources_are_not_failures(state):
+    message = btm.shape(raw(with_status(report(), reddit=(state, None))), "Palantir").message
+    assert "沒查成" not in message
+    assert "觀察窗內沒有內容" in message
+
+
+def test_failed_source_is_named_even_when_others_delivered():
+    evidence = with_status(
+        report(Spec("Palantir opens a Tokyo office")),
+        reddit=("auth-failed", "HTTP 403: Blocked"),
+        polymarket=("timeout", None),
+    )
+    message = btm.shape(raw(evidence), "Palantir").message
+    assert "Tokyo office" in message
+    assert "沒查成:Polymarket 逾時\n" in message  # Reddit 有拿到東西,不算沒查成
 
 
 def test_relevance_floor_excludes_entity_miss_and_zero_clusters():

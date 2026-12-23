@@ -204,6 +204,34 @@ def _source_label(source: str) -> str:
     return render.SOURCE_LABELS.get(source, source.replace("_", " ").title())
 
 
+# 引擎記下的「這個來源沒查成」。no-results 是查成了但沒東西,skipped-unconfigured
+# 是本來就沒開,兩者都不是故障。
+_FAILURE_TEXT = {
+    "auth-failed": "被擋",
+    "rate-limited": "被限流",
+    "unreachable": "連不上",
+    "timeout": "逾時",
+    "schema-drift": "格式變了",
+    "error": "出錯",
+}
+
+
+def _failures(report: schema.Report) -> tuple[str, ...]:
+    """沒查成、而且一筆都沒拿到的來源,如 ("Reddit 被擋(HTTP 403)",)。
+
+    2026-11-11 起 Reddit 關掉免登入搜尋,早報連續六週寫「觀察窗內沒有內容」,
+    owner 看不出是沒新聞還是沒查成。Report 裡一直有寫原因,只是沒印出來。
+    """
+    found = []
+    for source, outcome in sorted(report.source_status.items()):
+        text = _FAILURE_TEXT.get(outcome.state)
+        if not text or report.items_by_source.get(source):
+            continue
+        code = re.search(r"\bHTTP (\d{3})\b", outcome.detail or "")
+        found.append(f"{_source_label(source)} {text}" + (f"(HTTP {code.group(1)})" if code else ""))
+    return tuple(found)
+
+
 # ── 資料模型:一條 storyline 在訊息裡需要的全部欄位 ────────────────────
 
 
@@ -229,6 +257,7 @@ class Head:
     range_from: str = ""
     range_to: str = ""
     sources: tuple[str, ...] = ()  # 有回應的來源(標籤)
+    failures: tuple[str, ...] = ()  # 沒查成的來源與原因
     input_state: str = "valid"  # valid / incomplete / invalid-report
     input_error: str = ""
 
@@ -247,6 +276,7 @@ class Shaped:
     input_state: str = "valid"
     input_error: str = ""
     responsive_sources: bool = False
+    failures: tuple[str, ...] = ()
 
 
 # ── 輸入解析:Report(JSON)或 brief 文字 → Head + Story 清單 ──────────
@@ -345,6 +375,7 @@ def stories_from_report(report: schema.Report) -> tuple[Head, list[Story]]:
         range_from=report.range_from,
         range_to=report.range_to,
         sources=tuple(_source_label(s) for s in active),
+        failures=_failures(report),
     )
     return head, [_story_from_cluster(cluster, candidate_by_id) for cluster in visible]
 
@@ -544,7 +575,10 @@ def _render_head(head: Head, topic: str, now: datetime.datetime | None = None) -
     window = f"觀察窗 {head.range_from} → {head.range_to} (UTC)" if head.range_from and head.range_to else ""
     sources = "有回應的來源:" + ("、".join(head.sources) if head.sources else "無")
     second = " · ".join(p for p in (window, sources) if p)
-    return f"{first}\n{second}"
+    lines = [first, second]
+    if head.failures:
+        lines.append("⚠️ 沒查成:" + "、".join(head.failures))
+    return "\n".join(lines)
 
 
 def _shortfall_note(
@@ -586,6 +620,8 @@ def _empty_note(topic: str, head: Head, candidates: int, repeats: int, dropped: 
         )
     if head.sources:
         return f"📭 {label}有資料，但沒有符合選條條件的內容。"
+    if head.failures:
+        return f"⚠️ {label}今天沒查成,不代表沒有新消息。"
     return f"📭 {label}觀察窗內沒有內容。"
 
 
@@ -648,6 +684,7 @@ def shape_stories(
         input_state=head.input_state,
         input_error=head.input_error,
         responsive_sources=bool(head.sources),
+        failures=head.failures,
     )
 
 
@@ -797,6 +834,11 @@ def main(argv: list[str]) -> int:
         print(
             f"::notice title=daily-brief 沒有新東西::「{label}」候選 {shaped.candidates} 條,"
             f"全部在近 {args.window} 天送過",
+            file=sys.stderr,
+        )
+    elif shaped.items == 0 and shaped.failures and not shaped.responsive_sources:
+        print(
+            f"::warning title=daily-brief 來源沒查成::「{label}」{'、'.join(shaped.failures)}",
             file=sys.stderr,
         )
     elif shaped.items == 0:
