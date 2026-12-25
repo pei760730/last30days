@@ -58,3 +58,11 @@ def _reset_reddit_keyless_memo():
     _http.reset_reddit_keyless_memo()
     yield
     _http.reset_reddit_keyless_memo()
+
+
+@pytest.fixture(autouse=True)
+def _no_keyless_news_network():
+    """Fork: the keyless web lane asks the news feeds first; no test may reach
+    them. test_fork_keyless_news overrides this fixture (same name)."""
+    with mock.patch("lib.keyless_news._feed", return_value=[]):
+        yield
