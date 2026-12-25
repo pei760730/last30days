@@ -1,7 +1,8 @@
 """Dated news for the keyless web lane: Bing News RSS + Google News RSS.
 
 Fork-only module (upstream has no such file), so an upstream sync never
-conflicts here; the single hook is in ``grounding.web_search``.
+conflicts here; the hook is the ``prefer_news`` flag of ``grounding.web_search``, set
+only by the pipeline's Web lane.
 
 Why it exists: the scraped search pages behind ``web_search_keyless`` never
 carry a publish date, and normalization drops undated web items unless the plan
@@ -34,7 +35,8 @@ _TIMEOUT = 15
 _SNIPPET_CHARS = 500
 # Below this many in-window Bing stories, ask Google too.
 _ENOUGH = 5
-# "$Palantir (PLTR.US)$" is a forum page, not a headline.
+# "$Palantir (PLTR.US)$" is a forum page, not a headline. ASCII titles only:
+# Chinese and Japanese headlines have no spaces to count words by.
 _MIN_TITLE_WORDS = 3
 # Same floor tier as web_search_keyless: paid and native results stay preferred.
 _RELEVANCE = 0.6
@@ -45,7 +47,7 @@ _TAG_RE = re.compile(r"<[^>]+>")
 def search(query: str, date_range: tuple[str, str]) -> tuple[list[dict], dict]:
     """Return (items, artifact) for stories published inside ``date_range``.
 
-    Never raises. Returns every in-window story; the pipeline ranks them and
+    Never raises; a malformed row is skipped. Returns every in-window story; the pipeline ranks them and
     applies its own per-stream limit.
     """
     items = _in_window(_bing(query), date_range)
@@ -89,7 +91,10 @@ def _bing(query: str) -> list[dict]:
     for node in _feed(f"{_BING_URL}?{urlencode(params)}"):
         link = _text(node.findtext("link"))
         # .../news/apiclick.aspx?...&url=<publisher link>
-        url = parse_qs(urlparse(link).query).get("url", [link])[0]
+        try:
+            url = parse_qs(urlparse(link).query).get("url", [link])[0]
+        except ValueError:
+            continue
         snippet = _text(node.findtext("description"))
         _append(items, node, url, url, snippet, "Bing News")
     return items
@@ -100,14 +105,22 @@ def _append(
 ) -> None:
     title = _text(node.findtext("title"))
     published = _date(node.findtext("pubDate"))
-    if not published or len(title.split()) < _MIN_TITLE_WORDS:
+    if not title or not published:
+        return
+    if title.isascii() and len(title.split()) < _MIN_TITLE_WORDS:
         return
     if not url.startswith(("http://", "https://")):
+        return
+    try:
+        domain = urlparse(url).netloc
+        if site:
+            domain = urlparse(site).netloc
+    except ValueError:  # e.g. "http://[bad/x"
         return
     items.append({
         "title": title,
         "url": url,
-        "source_domain": urlparse(site or url).netloc.lower(),
+        "source_domain": domain.lower(),
         "snippet": snippet[:_SNIPPET_CHARS],
         "date": published,
         "relevance": _RELEVANCE,
@@ -132,8 +145,8 @@ def _text(value: str | None) -> str:
 def _date(value: str | None) -> str | None:
     try:
         parsed = parsedate_to_datetime(value or "")
-    except (TypeError, ValueError):
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc).date().isoformat()
+    except (TypeError, ValueError, OverflowError):
         return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc).date().isoformat()

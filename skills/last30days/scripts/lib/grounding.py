@@ -228,8 +228,15 @@ def web_search(
     date_range: tuple[str, str],
     config: dict,
     backend: str = "auto",
+    *,
+    prefer_news: bool = False,
 ) -> tuple[list[dict], dict]:
-    """Run web search with the specified or auto-detected backend."""
+    """Run web search with the specified or auto-detected backend.
+
+    ``prefer_news`` (fork): on the keyless backend, ask dated news feeds first.
+    Only for topic research; callers looking for a careers page, a profile or a
+    list of rivals need web pages, and a headline would be a wrong answer.
+    """
     if backend == "auto":
         if config.get("BRAVE_API_KEY"):
             backend = "brave"
@@ -275,7 +282,8 @@ def web_search(
     elif backend == "keyless":
         # Fork: dated news first. Scraped search pages carry no date, so a plan
         # that wants recent evidence discards all of them (see keyless_news).
-        items, artifact = keyless_news.search(query, date_range)
+        if prefer_news:
+            items, artifact = keyless_news.search(query, date_range)
         if not items:
             items, artifact = web_search_keyless.keyless_search(query, date_range, config)
     elif backend != "none":

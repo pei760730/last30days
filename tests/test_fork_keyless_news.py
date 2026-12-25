@@ -9,6 +9,8 @@ what this lane returns must survive the strictest plan.
 
 from __future__ import annotations
 
+import re
+from pathlib import Path
 from unittest import mock
 from urllib.parse import parse_qs, urlparse
 from xml.sax.saxutils import escape
@@ -48,7 +50,8 @@ def _run(bing=(), google=(), query="MP Materials rare earth"):
     """Run the real search against canned feeds; returns (items, artifact, urls)."""
     urls = []
 
-    def fake_get_text(url, **_kwargs):
+    def fake_get_text(url, *, accept, timeout, retries):
+        assert timeout * retries <= 30, "one slow feed must not stall the whole lane"
         urls.append(url)
         rows = bing if "bing.com" in url else google
         return rows if rows is None or isinstance(rows, str) else f"<rss><channel>{''.join(rows)}</channel></rss>"
@@ -70,7 +73,7 @@ def test_bing_story_is_dated_direct_and_summarized() -> None:
         "source_domain": "pub.example",
         "snippet": "A summary.",
         "date": "2026-12-24",
-        "relevance": keyless_news._RELEVANCE,
+        "relevance": 0.6,  # the floor tier: never outranks paid or native results
         "why_relevant": "Bing News",
     }
     assert artifact["resultCount"] == 5
@@ -110,6 +113,44 @@ def test_window_edges_are_inclusive() -> None:
     assert [item["date"] for item in _run(bing=rows)[0]] == ["2026-12-25", "2026-11-25"]
 
 
+def test_google_rows_outside_the_window_are_dropped() -> None:
+    rows = [_google_item("Published the day after", day="26"), _google_item("Published in the window")]
+    assert [item["date"] for item in _run(google=rows)[0]] == ["2026-12-23"]
+
+
+@pytest.mark.parametrize("stamp, expected", [
+    ("Thu, 24 Dec 2026 23:30:00 -0500", "2026-12-25"),
+    ("Thu, 24 Dec 2026 02:00:00 +0800", "2026-12-23"),
+    ("Thu, 24 Dec 2026 23:30:00", "2026-12-24"),  # no zone: read as UTC, not local time
+    ("Thu, 24 Dec 2026 02:00:00", "2026-12-24"),
+])
+def test_dates_are_utc(stamp, expected) -> None:
+    row = _bing_item("MP Materials story number one").replace("Thu, 24 Dec 2026 04:37:00 GMT", stamp)
+    assert [item["date"] for item in _run(bing=[row])[0]] == [expected]
+
+
+@pytest.mark.parametrize("bad", [
+    _bing_item("A row with a broken link", url="http://[bad/x"),
+    _bing_item("A row with a broken redirect").replace("http://www.bing.com/", "http://[bad/"),
+    _bing_item("A row with an impossible date").replace(
+        "Thu, 24 Dec 2026 04:37:00 GMT", "Fri, 31 Dec 9999 23:00:00 -0500"),
+], ids=["link", "redirect", "date"])
+def test_one_malformed_row_does_not_cost_the_others(bad) -> None:
+    items, _, _ = _run(bing=[bad, *ENOUGH])
+    assert [item["url"] for item in items] == [f"https://pub.example/{n}" for n in range(5)]
+
+
+def test_headlines_without_spaces_are_kept() -> None:
+    assert _run(bing=[_bing_item("稀土出口管制升級引發供應鏈憂慮")])[0]
+
+
+def test_markup_is_stripped_and_long_summaries_are_cut() -> None:
+    items, _, _ = _run(bing=[_bing_item("<b>MP</b> Materials &amp; friends", desc="<p>" + "word " * 300 + "</p>")])
+    assert items[0]["title"] == "MP Materials & friends"
+    assert items[0]["snippet"].startswith("word word")
+    assert len(items[0]["snippet"]) == 500
+
+
 def test_queries_match_what_each_feed_understands() -> None:
     _, _, urls = _run(query="PLTR stock analysis OR Palantir valuation")
     asked = {urlparse(url).netloc: parse_qs(urlparse(url).query)["q"][0] for url in urls}
@@ -128,13 +169,29 @@ def test_news_survives_every_freshness_mode(mode) -> None:
     assert {item.date_confidence for item in kept} == {"high"}
 
 
-def test_grounding_uses_news_and_leaves_scraping_as_the_fallback() -> None:
-    news = [{"title": "t", "url": "https://pub.example/a", "date": "2026-12-24"}]
-    scraped = [{"title": "s", "url": "https://pub.example/b", "date": None}]
-    with mock.patch.object(keyless_news, "search", return_value=(news, {"keyless_backend": "news-rss"})), \
-         mock.patch.object(web_search_keyless, "keyless_search", return_value=(scraped, {})) as scrape:
-        assert grounding.web_search("q", WINDOW, {}, backend="keyless")[0] == news
-        scrape.assert_not_called()
-    with mock.patch.object(keyless_news, "search", return_value=([], {})), \
-         mock.patch.object(web_search_keyless, "keyless_search", return_value=(scraped, {})):
-        assert grounding.web_search("q", WINDOW, {}, backend="keyless")[0] == scraped
+NEWS = [{"title": "t", "url": "https://pub.example/a", "date": "2026-12-24"}]
+SCRAPED = [{"title": "s", "url": "https://pub.example/b", "date": None}]
+
+
+@pytest.mark.parametrize("news, asks, expected", [
+    (NEWS, {"prefer_news": True}, NEWS),
+    ([], {"prefer_news": True}, SCRAPED),
+    (NEWS, {}, SCRAPED),  # careers, handles, competitors: a headline is a wrong answer
+])
+def test_grounding_uses_news_only_when_asked_and_falls_back_to_scraping(news, asks, expected) -> None:
+    with mock.patch.object(keyless_news, "search", return_value=(news, {})) as ask, \
+         mock.patch.object(web_search_keyless, "keyless_search", return_value=(SCRAPED, {})) as scrape:
+        assert grounding.web_search("q", WINDOW, {}, backend="keyless", **asks)[0] == expected
+    assert ask.called == bool(asks)
+    assert scrape.called == (expected is SCRAPED)
+
+
+def test_only_the_web_lane_asks_for_news() -> None:
+    lib = Path(grounding.__file__).parent
+    calls = {
+        path.name: re.findall(r"grounding\.web_search\((?!\))[^)]*\)", path.read_text(encoding="utf-8"))
+        for path in lib.glob("*.py")
+    }
+    asking = {name for name, found in calls.items() if any("prefer_news=True" in call for call in found)}
+    assert asking == {"pipeline.py"}
+    assert {"jobs.py", "resolve.py", "competitors.py"} <= {name for name, found in calls.items() if found}

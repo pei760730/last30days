@@ -4313,7 +4313,7 @@ def _retrieve_stream_impl(
         return _mock_stream_results(source, subquery)
     if source == "grounding":
         return grounding.web_search(
-            subquery.search_query, date_range, config, backend=web_backend)
+            subquery.search_query, date_range, config, backend=web_backend, prefer_news=True)
     if source == "jobs":
         return jobs.search_jobs(
             raw_topic or topic or subquery.search_query,
