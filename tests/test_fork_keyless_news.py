@@ -10,6 +10,7 @@ what this lane returns must survive the strictest plan.
 from __future__ import annotations
 
 import re
+from http.client import IncompleteRead
 from pathlib import Path
 from unittest import mock
 from urllib.parse import parse_qs, urlparse
@@ -54,6 +55,8 @@ def _run(bing=(), google=(), query="MP Materials rare earth"):
         assert timeout * retries <= 30, "one slow feed must not stall the whole lane"
         urls.append(url)
         rows = bing if "bing.com" in url else google
+        if isinstance(rows, Exception):
+            raise rows
         return rows if rows is None or isinstance(rows, str) else f"<rss><channel>{''.join(rows)}</channel></rss>"
 
     with mock.patch.object(keyless_news.http, "get_text", side_effect=fake_get_text):
@@ -80,7 +83,10 @@ def test_bing_story_is_dated_direct_and_summarized() -> None:
     assert len(urls) == 1, "five direct links are enough; do not add Google redirects"
 
 
-@pytest.mark.parametrize("bing", [ENOUGH[:4], [], None, "<html>blocked"], ids=["thin", "empty", "down", "not-xml"])
+@pytest.mark.parametrize("bing", [
+    ENOUGH[:4], [], None, "<html>blocked",
+    UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"), IncompleteRead(b"<rss>"),
+], ids=["thin", "empty", "down", "not-xml", "garbled", "cut-off"])
 def test_google_fills_in_when_bing_is_thin_or_down(bing) -> None:
     items, _, _ = _run(bing=bing, google=[_google_item("MP Materials surges on export ban")])
     last = items[-1]

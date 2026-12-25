@@ -23,6 +23,7 @@ import re
 import xml.etree.ElementTree as ET
 from datetime import date, timedelta, timezone
 from email.utils import parsedate_to_datetime
+from http.client import HTTPException
 from urllib.parse import parse_qs, urlencode, urlparse
 
 from . import http
@@ -35,7 +36,8 @@ _TIMEOUT = 15
 _SNIPPET_CHARS = 500
 # Below this many in-window Bing stories, ask Google too.
 _ENOUGH = 5
-# "$Palantir (PLTR.US)$" is a forum page, not a headline. ASCII titles only:
+# "$Palantir (PLTR.US)$" is a forum page, not a headline (Google appends
+# " - Publisher", so there it can slip through). ASCII titles only:
 # Chinese and Japanese headlines have no spaces to count words by.
 _MIN_TITLE_WORDS = 3
 # Same floor tier as web_search_keyless: paid and native results stay preferred.
@@ -47,8 +49,8 @@ _TAG_RE = re.compile(r"<[^>]+>")
 def search(query: str, date_range: tuple[str, str]) -> tuple[list[dict], dict]:
     """Return (items, artifact) for stories published inside ``date_range``.
 
-    Never raises; a malformed row is skipped. Returns every in-window story; the pipeline ranks them and
-    applies its own per-stream limit.
+    Never raises; a malformed row is skipped. Returns every in-window
+    story; the pipeline ranks them and applies its own per-stream limit.
     """
     items = _in_window(_bing(query), date_range)
     if len(items) < _ENOUGH:
@@ -129,12 +131,10 @@ def _append(
 
 
 def _feed(url: str) -> list[ET.Element]:
-    text = http.get_text(url, accept="application/rss+xml", timeout=_TIMEOUT, retries=2)
-    if not text:
-        return []
     try:
-        return list(ET.fromstring(text).iter("item"))
-    except ET.ParseError:
+        text = http.get_text(url, accept="application/rss+xml", timeout=_TIMEOUT, retries=2)
+        return list(ET.fromstring(text).iter("item")) if text else []
+    except (ET.ParseError, UnicodeDecodeError, HTTPException):  # garbled or cut-off body
         return []
 
 
