@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from urllib.parse import urlparse
 
-from . import dates, env, http, parallel_mcp, schema, web_search_keyless
+from . import dates, env, http, keyless_news, parallel_mcp, schema, web_search_keyless
 
 
 @dataclass(frozen=True)
@@ -273,7 +273,11 @@ def web_search(
             query, date_range, config.get("PARALLEL_API_KEY")
         )
     elif backend == "keyless":
-        items, artifact = web_search_keyless.keyless_search(query, date_range, config)
+        # Fork: dated news first. Scraped search pages carry no date, so a plan
+        # that wants recent evidence discards all of them (see keyless_news).
+        items, artifact = keyless_news.search(query, date_range)
+        if not items:
+            items, artifact = web_search_keyless.keyless_search(query, date_range, config)
     elif backend != "none":
         raise ValueError(f"Unsupported web backend: {backend!r}")
     else:
